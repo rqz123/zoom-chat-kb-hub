@@ -18,6 +18,8 @@ const confirmMerge = document.querySelector("#confirmMerge");
 let mergeSourceId = null;
 let progressTimer = null;
 let internalNoteTopicId = null;
+// Conversation Topics filters; the channel is remembered in this browser.
+const topicFilter = {channel: (() => { try { return localStorage.getItem("topicChannel") || ""; } catch { return ""; } })(), search: ""};
 const topicLanguageBuffer = new Map();
 const esc = value => String(value ?? "").replace(/[&<>'"]/g, char => ({"&":"&amp;","<":"&lt;",">":"&gt;","'":"&#39;",'"':"&quot;"}[char]));
 const localDateFormatter = new Intl.DateTimeFormat(undefined, {year:"numeric",month:"short",day:"numeric",hour:"numeric",minute:"2-digit",timeZoneName:"short"});
@@ -131,13 +133,39 @@ function drawChannels() {
 }
 
 async function topics() {
-  const [rows, ai, knowledgeSettings] = await Promise.all([api("/api/topics"), api("/api/ai/status"), api("/api/settings/knowledge")]);
+  const channels = await api("/api/topics/channels");
+  if (topicFilter.channel && !channels.some(channel=>channel.id===topicFilter.channel)) setTopicChannel("");
+  const [rows, ai, knowledgeSettings] = await Promise.all([api(topicListUrl()), api("/api/ai/status"), api("/api/settings/knowledge")]);
+  const total = channels.reduce((sum, channel)=>sum+channel.topic_count, 0);
   content.innerHTML = `<div class="panel"><div class="panel-head"><div><h2>Conversation topics</h2><p class="muted">Topics remain here for ${knowledgeSettings.maturity_days} days, then are automatically summarized in their source language and archived to the Knowledge Base. Keep Tracking leaves selected topics in this list after archiving.</p><p class="muted">${ai.configured?`${esc(ai.model_tier)} tier · ${esc(ai.model)}`:"OpenAI API is not configured"}</p></div><div class="actions">
     <button class="primary" id="analyzeTopics" ${ai.configured?"":"disabled"}>Extract New Topics</button></div></div>
-    <div class="toolbar"><input id="topicSearch" placeholder="Search titles, problems, or discussions"><button class="secondary" id="searchTopics">Search</button></div><div id="topicList">${topicRows(rows)}</div></div>`;
-  document.querySelector("#searchTopics").onclick=async()=>{const query=document.querySelector("#topicSearch").value;document.querySelector("#topicList").innerHTML=topicRows(await api(`/api/topics?search=${encodeURIComponent(query)}`));bindTopics();};
+    <div class="toolbar"><div class="topic-filters"><select id="topicChannel" title="Show topics from one chat channel"><option value="">All channels (${total})</option>${channels.map(channel=>`<option value="${esc(channel.id)}" ${channel.id===topicFilter.channel?"selected":""}>${esc(channel.name)} (${channel.topic_count})</option>`).join("")}</select><input id="topicSearch" placeholder="Search titles, problems, or discussions" value="${esc(topicFilter.search)}"></div><button class="secondary" id="searchTopics">Search</button></div><div id="topicList">${topicRows(rows)}</div></div>`;
+  document.querySelector("#searchTopics").onclick=()=>{topicFilter.search=document.querySelector("#topicSearch").value.trim();reloadTopicList();};
+  document.querySelector("#topicSearch").onkeydown=event=>{if(event.key==="Enter")document.querySelector("#searchTopics").click();};
+  document.querySelector("#topicChannel").onchange=event=>{setTopicChannel(event.target.value);reloadTopicList();};
   document.querySelector("#analyzeTopics").onclick=event=>work(event.target,async()=>{const result=await api("/api/topics/analyze",{method:"POST",body:JSON.stringify({max_windows:8})});show(`Processed ${result.processed} windows across the ${result.analysis_days}-day maturity period, created ${result.topics} topics, skipped ${result.skipped} unchanged windows${result.errors.length?`, ${result.errors.length} errors`:""}`);await topics();},{label:"Extracting…",title:"Extracting conversation topics",detail:`Reading messages inside the ${knowledgeSettings.maturity_days}-day knowledge maturity period and calling the configured AI model.`});
   bindTopics();
+}
+
+function setTopicChannel(channel) {
+  topicFilter.channel = channel;
+  try { if (channel) localStorage.setItem("topicChannel", channel); else localStorage.removeItem("topicChannel"); } catch {}
+}
+
+function topicListUrl() {
+  const params = new URLSearchParams();
+  if (topicFilter.search) params.set("search", topicFilter.search);
+  if (topicFilter.channel) params.set("channel_id", topicFilter.channel);
+  const query = params.toString();
+  return `/api/topics${query ? `?${query}` : ""}`;
+}
+
+async function reloadTopicList() {
+  try {
+    const rows = await api(topicListUrl());
+    document.querySelector("#topicList").innerHTML = rows.length ? topicRows(rows) : '<p class="muted">No topics match this channel and search.</p>';
+    bindTopics();
+  } catch (error) { show(error.message, true); }
 }
 
 function topicRows(rows) {
@@ -156,7 +184,7 @@ function sourceList(rows) { return `<div class="source-list"><p class="muted">Or
 function internalNoteHistory(rows){return rows?.length?`<div class="internal-note-history"><h3>Internal notes · non-Zoom</h3><p class="muted">Private source notes stored locally. These are separate from the original Zoom messages.</p>${rows.map(note=>`<div class="internal-note-item"><span class="muted">${esc(fmtDate(note.created_at))}</span><div>${esc(note.note_text)}</div></div>`).join("")}</div>`:"";}
 function bindTopics() {
   document.querySelectorAll("[data-topic-switch-language]").forEach(button=>button.onclick=event=>work(event.target,async()=>{const id=button.dataset.topicSwitchLanguage;const target=button.dataset.currentLanguage==="chinese"?"english":"chinese";const key=`${id}:${target}`;let translated=topicLanguageBuffer.get(key);let cached=true;if(!translated){const result=await api(`/api/topics/${id}/translate`,{method:"POST",body:JSON.stringify({target_language:target})});translated=result.translation;cached=result.cached;topicLanguageBuffer.set(key,translated);}applyTopicLanguage(button.closest(".topic-card"),translated,target);show(`Showing ${target==="chinese"?"Chinese":"English"}${cached?" (cached)":""}. Original Zoom messages are unchanged.`);},{label:"Translating…",title:"Translating conversation topic",detail:"Translating the topic summary while keeping original Zoom messages unchanged."}));
-  document.querySelectorAll("[data-topic-search-kb]").forEach(button=>button.onclick=event=>work(event.target,async()=>{const id=button.dataset.topicSearchKb;const target=document.querySelector(`#topicSearchResults${id}`);const rows=await api(`/api/topics/${id}/search-knowledge`);target.innerHTML=`<div class="search-results"><h3>Related knowledge</h3>${knowledgeMatches(rows)}</div>`;bindKnowledge();},{label:"Searching…",title:"Searching the Knowledge Base",detail:"Translating the query when needed and matching it against knowledge stored in its original language."}));
+  document.querySelectorAll("[data-topic-search-kb]").forEach(button=>button.onclick=event=>work(event.target,async()=>{const id=button.dataset.topicSearchKb;const target=document.querySelector(`#topicSearchResults${id}`);if(target.dataset.loaded){target.innerHTML="";delete target.dataset.loaded;return;}const rows=await api(`/api/topics/${id}/search-knowledge`);target.dataset.loaded="1";target.innerHTML=`<div class="search-results"><div class="search-results-head"><h3>Related knowledge</h3><button class="secondary" data-close-kb="${id}">Close</button></div>${knowledgeMatches(rows)}</div>`;target.querySelector("[data-close-kb]").onclick=()=>{target.innerHTML="";delete target.dataset.loaded;};bindKnowledge();},{label:"Searching…",title:"Searching the Knowledge Base",detail:"Translating the query when needed and matching it against knowledge stored in its original language."}));
   document.querySelectorAll("[data-topic-merge]").forEach(button=>button.onclick=event=>work(event.target,()=>openMerge(button.dataset.topicMerge,button.dataset.topicTitle)));
   document.querySelectorAll("[data-topic-note]").forEach(button=>button.onclick=()=>openInternalNote(button.dataset.topicNote,button.dataset.topicTitle));
   document.querySelectorAll("[data-topic-keep]").forEach(button=>button.onclick=event=>work(event.target,async()=>{const enabled=button.dataset.enabled==="true";if(enabled&&!confirm("Turn off Keep Tracking? This topic will follow the normal archive visibility period."))return;await api(`/api/topics/${button.dataset.topicKeep}/tracking`,{method:"PATCH",body:JSON.stringify({enabled:!enabled})});show(enabled?"Keep Tracking turned off":"Topic will remain in Conversation Topics after archiving");await topics();}));

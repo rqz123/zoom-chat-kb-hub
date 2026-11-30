@@ -354,14 +354,37 @@ def analyze_topics(body: TopicAnalyzeRequest) -> dict[str, Any]:
         _raise_safe(error)
 
 
-@app.get("/api/topics")
-def list_topics(search: str = "", status: str = "", limit: int = Query(100, ge=1, le=500)) -> list[dict[str, Any]]:
-    clauses = [
+def _visible_topic_filter() -> tuple[list[str], list[Any]]:
+    """Topics shown on Conversation Topics: current, tracked, and recent or kept."""
+    return [
         "t.superseded_by_id IS NULL",
         "t.ignored_at IS NULL",
         "(t.keep_tracking=1 OR (t.archived_at IS NULL AND t.last_message_at>?))",
-    ]
-    parameters: list[Any] = [knowledge_pipeline.cutoff()]
+    ], [knowledge_pipeline.cutoff()]
+
+
+@app.get("/api/topics/channels")
+def list_topic_channels() -> list[dict[str, Any]]:
+    """Channels that have topics on Conversation Topics, with how many each has."""
+    clauses, parameters = _visible_topic_filter()
+    with db.connect() as connection:
+        rows = connection.execute(
+            f"""SELECT c.id,c.name,COUNT(*) topic_count FROM conversation_topics t
+                JOIN channels c ON c.id=t.channel_id WHERE {' AND '.join(clauses)}
+                GROUP BY c.id,c.name ORDER BY c.name COLLATE NOCASE,c.id""",
+            parameters,
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+@app.get("/api/topics")
+def list_topics(
+    search: str = "", status: str = "", channel_id: str = "", limit: int = Query(100, ge=1, le=500)
+) -> list[dict[str, Any]]:
+    clauses, parameters = _visible_topic_filter()
+    if channel_id:
+        clauses.append("t.channel_id=?")
+        parameters.append(channel_id)
     if search:
         clauses.append("(t.title LIKE ? OR t.problem_summary LIKE ? OR t.discussion_summary LIKE ? OR t.internal_context_summary LIKE ?)")
         parameters.extend([f"%{search}%"] * 4)
