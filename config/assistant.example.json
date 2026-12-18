@@ -1,0 +1,10 @@
+{
+  "version": "example",
+  "channels": [
+    {"id": "zoom-channel-id", "name": "Channel name (for readers; the ID decides)"}
+  ],
+  "internal_domains": ["dten.com", "cn.dten.com", "displayten.com.cn"],
+  "backfill_days": 35,
+  "deletion_recheck_days": 30,
+  "message_link_template": "http://127.0.0.1:8765/source/messages/{channel_id}/{message_id}"
+}

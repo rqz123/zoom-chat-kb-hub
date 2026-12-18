@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS messages (
     thread_id TEXT,
     reply_to_message_id TEXT,
     raw_json TEXT NOT NULL,
+    deleted_at TEXT,
     UNIQUE(channel_id, zoom_message_id)
 );
 CREATE INDEX IF NOT EXISTS idx_messages_channel_time ON messages(channel_id, sent_at DESC);
@@ -239,6 +240,72 @@ class Database:
             )
             self._migrate_conversation_topics(connection)
             self._migrate_knowledge_pipeline(connection)
+            self._migrate_assistant(connection)
+
+    @staticmethod
+    def _migrate_assistant(connection: sqlite3.Connection) -> None:
+        """Tables behind the read-only /api/v1 feed for the work assistant."""
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(messages)")}
+        if "deleted_at" not in columns:
+            connection.execute("ALTER TABLE messages ADD COLUMN deleted_at TEXT")
+        connection.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS assistant_segments (
+                channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+                anchor_message_id TEXT NOT NULL,
+                input_hash TEXT NOT NULL,
+                status TEXT NOT NULL,
+                error TEXT,
+                processed_at TEXT NOT NULL,
+                PRIMARY KEY(channel_id,anchor_message_id)
+            );
+            -- Rows are never removed: deleted=1 is the tombstone.
+            CREATE TABLE IF NOT EXISTS assistant_digests (
+                id TEXT PRIMARY KEY,
+                channel_id TEXT NOT NULL,
+                source_ids_json TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                deleted INTEGER NOT NULL DEFAULT 0,
+                deleted_reason TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_assistant_digests_updated ON assistant_digests(updated_at,id);
+            CREATE INDEX IF NOT EXISTS idx_assistant_digests_channel ON assistant_digests(channel_id,deleted);
+            CREATE TABLE IF NOT EXISTS assistant_items (
+                id TEXT PRIMARY KEY,
+                digest_id TEXT NOT NULL REFERENCES assistant_digests(id),
+                channel_id TEXT NOT NULL,
+                type TEXT NOT NULL,
+                source_message_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                deleted INTEGER NOT NULL DEFAULT 0,
+                deleted_reason TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_assistant_items_updated ON assistant_items(updated_at,id);
+            CREATE INDEX IF NOT EXISTS idx_assistant_items_digest ON assistant_items(digest_id,deleted);
+            CREATE TABLE IF NOT EXISTS assistant_ai_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                called_at TEXT NOT NULL,
+                purpose TEXT NOT NULL,
+                source TEXT NOT NULL,
+                content_type TEXT NOT NULL,
+                redaction_level TEXT NOT NULL,
+                input_content_hash TEXT NOT NULL,
+                model TEXT NOT NULL,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                status TEXT NOT NULL,
+                error TEXT
+            );
+            """
+        )
+        connection.execute(
+            """INSERT OR IGNORE INTO app_settings(key,value)
+               VALUES('assistant_history_since',strftime('%Y-%m-%dT%H:%M:%SZ','now'))"""
+        )
 
     @staticmethod
     def _migrate_sync_cursors(connection: sqlite3.Connection) -> None:

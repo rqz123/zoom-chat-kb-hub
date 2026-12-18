@@ -245,6 +245,39 @@ class SyncService:
             "changed": True,
         }
 
+    def recheck_channel(self, channel_id: str, days: int) -> dict[str, int]:
+        """Re-read recent messages to pick up edits and mark ones Zoom no longer returns.
+
+        The list API does not report deletions, so absence is the only signal. An
+        implausible number of absences means lost access, not deletions: raise instead.
+        """
+        end = datetime.now(timezone.utc)
+        start = end - timedelta(days=days)
+        messages = list(self.client.iter_messages(channel_id, start, end))
+        returned = {str(message.get("id") or message.get("message_id") or "") for message in messages}
+        with self.db.connect() as connection:
+            # Margins keep messages at either edge of the query from looking deleted.
+            local = [
+                row["zoom_message_id"] for row in connection.execute(
+                    """SELECT zoom_message_id FROM messages
+                       WHERE channel_id=? AND deleted_at IS NULL AND sent_at>? AND sent_at<?""",
+                    (channel_id, self._to_iso(start + timedelta(minutes=5)), self._to_iso(end - timedelta(minutes=5))),
+                )
+            ]
+        missing = [message_id for message_id in local if message_id not in returned]
+        if len(missing) > 5 and len(missing) * 2 > len(local):
+            raise RuntimeError(
+                f"Zoom returned only {len(local) - len(missing)} of {len(local)} known messages; deletions were not applied."
+            )
+        changed, _ = self._store_channel_messages(channel_id, messages)
+        stamp = now_iso()
+        with self.db.connect() as connection:
+            connection.executemany(
+                "UPDATE messages SET deleted_at=? WHERE channel_id=? AND zoom_message_id=?",
+                [(stamp, channel_id, message_id) for message_id in missing],
+            )
+        return {"changed": changed, "deleted": len(missing)}
+
     @staticmethod
     def _to_iso(value: datetime) -> str:
         return value.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -283,7 +316,8 @@ class SyncService:
                        VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(channel_id,zoom_message_id) DO UPDATE SET
                        sender_name=excluded.sender_name,sender_member_id=excluded.sender_member_id,
                        sent_at=excluded.sent_at,body=excluded.body,body_state=excluded.body_state,
-                       thread_id=excluded.thread_id,reply_to_message_id=excluded.reply_to_message_id,raw_json=excluded.raw_json""",
+                       thread_id=excluded.thread_id,reply_to_message_id=excluded.reply_to_message_id,raw_json=excluded.raw_json,
+                       deleted_at=NULL""",
                     (channel_id, message_id, sender_name,
                      sender.get("member_id") or message.get("send_member_id") or message.get("sender_member_id"), sent_at, body, state,
                      message.get("thread_id") or message.get("reply_main_message_id"),

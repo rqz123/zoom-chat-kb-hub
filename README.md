@@ -118,6 +118,57 @@ retain links to the original Zoom Chat messages, which can be expanded verbatim 
 the UI. Zoom threads are grouped with their root messages even when replies arrive
 days later.
 
+## Work assistant feed (`/api/v1`)
+
+The local service also exposes a read-only feed for the Daily Cross-Source Insight assistant,
+on the same address: `http://127.0.0.1:8765/api/v1`. There is no second port or process.
+
+Set it up once on each computer, then restart the service:
+
+```powershell
+.\.venv\Scripts\python.exe -m zoom_kb.assistant_cli setup
+.\stop.cmd
+.\start.cmd
+```
+
+`setup` writes `data\assistant_config.json` from the channels selected for sync, creates the
+assistant's token, and moves the OpenAI key from `data\openai_config.json` to Windows Credential
+Manager. Review the channel list: only channels in that file are ever published. Change its
+`version` whenever you edit it. Removing a channel hides it at once and tombstones its records
+after the next sync.
+
+Send the token as `Authorization: Bearer <token>`. It is stored under `ZoomHub-AssistantApi`, user
+`work-assistant`; on the same Windows account, Python's `keyring.get_password` can read it, or print
+it with `assistant_cli show-token`.
+
+| Endpoint | Returns |
+|---|---|
+| `GET /api/v1/health` | Status, coverage for each channel, record counts, errors, `history_since` |
+| `GET /api/v1/digest?since=&until=&limit=&cursor=` | One digest per subject within a conversation |
+| `GET /api/v1/items?since=&until=&type=&limit=&cursor=` | Fact cards |
+| `GET /api/v1/threads/{digest id}` | One digest with its cards and key excerpts |
+
+- `since` is required; `until` defaults to now. A `since` before the retained range returns HTTP 400
+  with code `since_out_of_range` and `earliest_since`.
+- `limit` counts live records and tombstones together. `manifest.counts` and `content_hash` describe
+  that one response. Keep following `next_cursor` until it is null.
+- Any query parameter an endpoint does not list above returns HTTP 400 with code `unknown_parameter`.
+- `external_participants` is `true` if any sender's email domain is not in `internal_domains`,
+  `false` if every sender is internal, and `null` if a sender has no email and none is known to be external.
+- A conversation ends after more than two hours without a message.
+- Reading never calls OpenAI or Zoom. New data appears after **Sync Selected Channels**
+  (`POST /api/sync-runs`), which then extracts in the background; `/health` shows `pending_segments`
+  until it finishes. To sync every day, turn on **Settings → Automatic sync** and set a time (this
+  computer's local time; off by default). It runs while the service is running; a time missed while
+  the computer was off runs when the service is next running that day. A manual sync started while
+  another is running returns HTTP 409.
+- Each sync also re-reads the last 30 days of the published channels to find edited and deleted messages.
+- Messages are redacted locally (contact details, secrets, card and ID numbers) before OpenAI sees
+  them. Names are kept. Calls are recorded in the `assistant_ai_audit` table without their content.
+- `link` opens the original message on a local page. Zoom does not document a link format for single
+  messages; if you have one, set `message_link_template` (`{channel_id}`, `{message_id}`).
+- After each extraction an immutable fallback file is written to `data\assistant_exports`.
+
 ## Test
 
 ```powershell

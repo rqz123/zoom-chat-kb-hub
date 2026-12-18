@@ -30,6 +30,7 @@ from .config import (
     TOPIC_SOURCE_OVERLAP_MERGE_THRESHOLD,
     TOPIC_TRANSLATION_PROMPT_VERSION,
 )
+from .credentials import OPENAI_KEY, read_credential
 from .db import Database
 from .sync import now_iso, parse_zoom_time
 
@@ -124,8 +125,15 @@ def load_openai_settings() -> OpenAISettings:
             source = str(path)
             break
 
+    try:
+        stored_key = read_credential(OPENAI_KEY)
+    except (OSError, RuntimeError):
+        stored_key = None
+    if stored_key and "OPENAI_API_KEY" not in os.environ:
+        source = "Windows Credential Manager"
+
     return OpenAISettings(
-        api_key=os.getenv("OPENAI_API_KEY", str(payload.get("api_key") or "")),
+        api_key=os.getenv("OPENAI_API_KEY", stored_key or str(payload.get("api_key") or "")),
         model=os.getenv("OPENAI_MODEL", str(payload.get("model") or "gpt-5-mini")),
         base_url=os.getenv("OPENAI_BASE_URL", str(payload.get("base_url") or "")),
         source=source,

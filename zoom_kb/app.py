@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,10 +14,15 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .ai_topics import TopicAIService
+from .assistant import AssistantService
+from .assistant_api import assistant_router
+from .auto_sync import AutoSync
 from .config import (
     AI_MODEL_TIERS,
     AI_OUTPUT_LANGUAGES,
     ALLOWED_INITIAL_SYNC_DAYS,
+    ASSISTANT_CONFIG_PATH,
+    ASSISTANT_EXPORT_DIR,
     DB_PATH,
     DEFAULT_AI_MODEL_TIER,
     DEFAULT_AI_OUTPUT_LANGUAGE,
@@ -27,6 +33,7 @@ from .config import (
     ALLOWED_KNOWLEDGE_MATURITY_DAYS,
     DEFAULT_KNOWLEDGE_MATURITY_DAYS,
 )
+from .credentials import ASSISTANT_TOKEN, read_credential
 from .db import Database
 from .knowledge import KnowledgeService, normalize_question
 from .knowledge_pipeline import KnowledgePipeline
@@ -43,17 +50,42 @@ sync_service = SyncService(db, client)
 knowledge_service = KnowledgeService(db)
 topic_ai_service = TopicAIService(db)
 knowledge_pipeline = KnowledgePipeline(db, topic_ai_service)
+assistant_service = AssistantService(
+    db, topic_ai_service, sync_service, tokens, ASSISTANT_CONFIG_PATH, ASSISTANT_EXPORT_DIR
+)
+
+
+sync_lock = threading.Lock()
+
+
+def _auto_sync_once() -> str:
+    if not tokens.exists():
+        return "skipped: Zoom authorization is required"
+    result = _perform_sync()
+    if result is None:
+        return "skipped: a sync was already running"
+    if result["auth_required"]:
+        return "stopped: Zoom authorization has expired"
+    errors = len(result.get("errors") or [])
+    return (f"completed: {result['channels']} channels, {result['messages']} new or changed messages"
+            + (f", {errors} errors" if errors else ""))
+
+
+auto_sync = AutoSync(db, _auto_sync_once)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.initialize()
     tokens.import_legacy_if_needed()
+    auto_sync.start()
     yield
+    auto_sync.stop()
 
 
 app = FastAPI(title="Zoom Chat Knowledge Hub", version="0.2.0", lifespan=lifespan)
 app.include_router(oauth_router(tokens, ZOOM_CLIENT_ID))
+app.include_router(assistant_router(assistant_service, lambda: read_credential(ASSISTANT_TOKEN), app.version))
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
@@ -76,6 +108,11 @@ class ProbeRequest(BaseModel):
 
 class SyncDaysUpdate(BaseModel):
     days: int
+
+
+class AutoSyncUpdate(BaseModel):
+    enabled: bool
+    time: str
 
 
 class BackfillRequest(BaseModel):
@@ -279,6 +316,19 @@ def backfill_channel(channel_id: str, body: BackfillRequest) -> dict[str, Any]:
 def run_sync() -> dict[str, Any]:
     _require_auth()
     try:
+        result = _perform_sync()
+    except Exception as error:
+        _raise_safe(error)
+    if result is None:
+        raise HTTPException(409, "A sync is already running. Try again when it finishes.")
+    return result
+
+
+def _perform_sync() -> dict[str, Any] | None:
+    """One full sync, shared by the Sync button and the daily schedule. None if one is running."""
+    if not sync_lock.acquire(blocking=False):
+        return None
+    try:
         result = sync_service.sync_selected()
         try:
             result["topic_extraction"] = topic_ai_service.analyze_recent(
@@ -297,9 +347,11 @@ def run_sync() -> dict[str, Any]:
                 "UPDATE sync_runs SET detail=? WHERE id=?",
                 (json.dumps(detail, ensure_ascii=False), result["run_id"]),
             )
+        if not result["auth_required"]:
+            result["assistant_feed"] = assistant_service.after_sync()
         return result
-    except Exception as error:
-        _raise_safe(error)
+    finally:
+        sync_lock.release()
 
 
 @app.get("/api/sync-runs")
@@ -692,6 +744,19 @@ def set_sync_settings(body: SyncDaysUpdate) -> dict[str, int]:
         raise HTTPException(400, "Initial sync days must be 30, 90, or 180.")
     db.set_setting("initial_sync_days", str(body.days))
     return {"initial_sync_days": body.days}
+
+
+@app.get("/api/settings/auto-sync")
+def get_auto_sync_settings() -> dict[str, Any]:
+    return auto_sync.settings()
+
+
+@app.put("/api/settings/auto-sync")
+def set_auto_sync_settings(body: AutoSyncUpdate) -> dict[str, Any]:
+    try:
+        return auto_sync.update(body.enabled, body.time)
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
 
 
 @app.get("/api/settings/ai")

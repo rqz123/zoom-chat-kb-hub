@@ -59,7 +59,7 @@ const meta = {
   topics: ["Conversation Topics", "AI turns related Zoom messages into traceable business topics"],
   knowledge: ["Knowledge Base", "Automatically archived, reusable knowledge with original Zoom messages preserved"],
   mentions: ["Mentions", "Local follow-up list without changing Zoom read state"],
-  settings: ["Settings", "Configure identity matching, AI model tier, query language, and knowledge maturity"],
+  settings: ["Settings", "Configure automatic sync, identity matching, AI model tier, query language, and knowledge maturity"],
 };
 
 async function render(view = state.view) {
@@ -243,16 +243,22 @@ async function mentions() {
 }
 
 async function settings() {
-  const [identity, ai, knowledgeSettings, zoomAuth] = await Promise.all([api("/api/settings/identity"), api("/api/settings/ai"), api("/api/settings/knowledge"), api("/api/auth/zoom")]);
+  const [identity, ai, knowledgeSettings, zoomAuth, autoSync] = await Promise.all([api("/api/settings/identity"), api("/api/settings/ai"), api("/api/settings/knowledge"), api("/api/auth/zoom"), api("/api/settings/auto-sync")]);
   const languageLabels = {chinese:"Chinese (default)",english:"English"};
   const tierLabels = {low:"GPT-5 mini — economical",mid:"GPT-5.6 Luna — fast (default)",high:"GPT-5.6 Terra — highest quality"};
   content.innerHTML = `<div class="panel"><h2>Zoom authorization</h2><p>${!zoomAuth.token_present ? "Zoom authorization is required." : zoomAuth.auth_error ? `Authorization expired: ${esc(zoomAuth.auth_error.reason)} Reconnect Zoom to resume syncing.` : "Authorization token saved. Refresh channels to verify access."}</p><p class="muted">Registered callback must match: ${esc(zoomAuth.redirect_uri)}</p><a class="primary" href="${esc(zoomAuth.start_url)}">${zoomAuth.token_present ? "Reconnect Zoom" : "Authorize Zoom"}</a></div>
-    <div class="panel"><h2>AI model</h2><p class="muted">The API key remains in the external configuration file and is never shown here. Knowledge is always stored in the original conversation language; this language preference is used for query/display behavior.</p>
+    <div class="panel"><h2>Automatic sync</h2><p class="muted">Runs Sync Selected Channels once a day at this time (${esc(autoSync.timezone)}, this computer's time zone). The service must be running; if the computer was off at that time, the sync runs when the service is next running that day.</p>
+    <div class="field"><label><input type="checkbox" id="autoSyncEnabled" ${autoSync.enabled?"checked":""}> Sync automatically every day</label></div>
+    <div class="field"><label>Time</label><input type="time" id="autoSyncTime" value="${esc(autoSync.time)}"></div>
+    <p class="muted">${autoSync.enabled?`Next run: ${esc(autoSync.next_run.replace("T"," "))}`:"Automatic sync is off."}${autoSync.last_run_at?` · Last run: ${esc(fmtDate(autoSync.last_run_at))}, ${esc(autoSync.last_status||"")}`:""}</p>
+    <button class="primary" id="saveAutoSync">Save Automatic Sync</button></div>
+    <div class="panel"><h2>AI model</h2><p class="muted">The API key is never shown here. Knowledge is always stored in the original conversation language; this language preference is used for query/display behavior.</p>
     <div class="field"><label>Model tier</label><select id="modelTier">${Object.entries(ai.model_tiers).map(([tier,model])=>`<option value="${tier}" ${tier===ai.model_tier?"selected":""}>${esc(tierLabels[tier]||tier)} · ${esc(model)}</option>`).join("")}</select></div>
     <div class="field"><label>Preferred query language</label><select id="outputLanguage">${ai.output_languages.map(language=>`<option value="${language}" ${language===ai.output_language?"selected":""}>${esc(languageLabels[language]||language)}</option>`).join("")}</select></div>
     <p class="muted">Credential source: ${esc(ai.config_source)} · API ${ai.configured?"configured":"not configured"}</p><button class="primary" id="saveAI">Save AI Settings</button></div>
     <div class="panel"><h2>Knowledge maturity</h2><p class="muted">Recent topics stay in Conversation Topics. After this quiet period they are automatically archived to the Knowledge Base. Changing the period never deletes messages or knowledge.</p><div class="field"><label>Archive after</label><select id="maturityDays">${knowledgeSettings.allowed_days.map(day=>`<option value="${day}" ${day===knowledgeSettings.maturity_days?"selected":""}>${day} days${day===knowledgeSettings.default_days?" (default)":""}</option>`).join("")}</select></div><button class="primary" id="saveKnowledgeSettings">Save Knowledge Settings</button></div>
     <div class="panel"><h2>Mention identity</h2><p class="muted">Zoom member ID is the most accurate match. Display name is used as a fallback for newly synced messages.</p><div class="field"><label>Zoom member ID</label><input id="memberId" value="${esc(identity.member_id)}"></div><div class="field"><label>Zoom display name</label><input id="displayName" value="${esc(identity.display_name)}"></div><button class="primary" id="saveIdentity">Save Identity</button></div>`;
+  document.querySelector("#saveAutoSync").onclick=event=>work(event.target,async()=>{const result=await api("/api/settings/auto-sync",{method:"PUT",body:JSON.stringify({enabled:document.querySelector("#autoSyncEnabled").checked,time:document.querySelector("#autoSyncTime").value})});show(result.enabled?`Automatic sync on: daily at ${result.time}. Next run ${result.next_run.replace("T"," ")}.`:"Automatic sync is off.");await settings();});
   document.querySelector("#saveAI").onclick=event=>work(event.target,async()=>{const result=await api("/api/settings/ai",{method:"PUT",body:JSON.stringify({model_tier:document.querySelector("#modelTier").value,output_language:document.querySelector("#outputLanguage").value})});show(`AI settings saved: ${result.model} · ${result.output_language}`);await settings();});
   document.querySelector("#saveKnowledgeSettings").onclick=event=>work(event.target,async()=>{const maturity_days=Number(document.querySelector("#maturityDays").value);await api("/api/settings/knowledge",{method:"PUT",body:JSON.stringify({maturity_days})});show(`Knowledge maturity set to ${maturity_days} days.`);await settings();});
   document.querySelector("#saveIdentity").onclick=event=>work(event.target,async()=>{await api("/api/settings/identity",{method:"PUT",body:JSON.stringify({member_id:document.querySelector("#memberId").value,display_name:document.querySelector("#displayName").value})});show("Identity settings saved");});
